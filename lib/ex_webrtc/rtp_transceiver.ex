@@ -615,27 +615,36 @@ defmodule ExWebRTC.RTPTransceiver do
 
   # we have a codec but not rtx codec
   defp do_get_ssrc_attrs(%{ssrc: ssrc} = sender, _codec, false) do
-    case sender.track do
-      %MediaStreamTrack{streams: streams, id: id} when streams != [] ->
-        Enum.map(streams, fn stream ->
-          %ExSDP.Attribute.SSRC{id: ssrc, attribute: "msid", value: "#{stream} #{id}"}
-        end)
+    cname = "#{sender.id}"
+    cname_attr = %ExSDP.Attribute.SSRC{id: ssrc, attribute: "cname", value: cname}
 
-      %MediaStreamTrack{id: id} ->
-        [%ExSDP.Attribute.SSRC{id: ssrc, attribute: "msid", value: "- #{id}"}]
+    msid_attrs =
+      case sender.track do
+        %MediaStreamTrack{streams: streams, id: id} when streams != [] ->
+          Enum.map(streams, fn stream ->
+            %ExSDP.Attribute.SSRC{id: ssrc, attribute: "msid", value: "#{stream} #{id}"}
+          end)
 
-      nil ->
-        # If the track_id is missing, we will default to using the sender_id, following Chromium's approach:
-        # See: https://source.chromium.org/chromium/chromium/src/+/main:third_party/webrtc/pc/sdp_offer_answer.cc;l=739;drc=b8b5768e5d0d1c2a84fe4896eae884d97fd1131e;bpv=1;bpt=1
-        [%ExSDP.Attribute.SSRC{id: ssrc, attribute: "msid", value: "- #{sender.id}"}]
-    end
+        %MediaStreamTrack{id: id} ->
+          [%ExSDP.Attribute.SSRC{id: ssrc, attribute: "msid", value: "- #{id}"}]
+
+        nil ->
+          # If the track_id is missing, we will default to using the sender_id, following Chromium's approach:
+          # See: https://source.chromium.org/chromium/chromium/src/+/main:third_party/webrtc/pc/sdp_offer_answer.cc;l=739;drc=b8b5768e5d0d1c2a84fe4896eae884d97fd1131e;bpv=1;bpt=1
+          [%ExSDP.Attribute.SSRC{id: ssrc, attribute: "msid", value: "- #{sender.id}"}]
+      end
+
+    [cname_attr | msid_attrs]
   end
 
   # we have both codec and rtx codec
   defp do_get_ssrc_attrs(%{ssrc: ssrc, rtx_ssrc: rtx_ssrc} = sender, _codec, _rtx_codec) do
     fid = %ExSDP.Attribute.SSRCGroup{semantics: "FID", ssrcs: [ssrc, rtx_ssrc]}
+    cname = "#{sender.id}"
+    cname_attr = %ExSDP.Attribute.SSRC{id: ssrc, attribute: "cname", value: cname}
+    rtx_cname_attr = %ExSDP.Attribute.SSRC{id: rtx_ssrc, attribute: "cname", value: cname}
 
-    ssrc_attrs =
+    msid_attrs =
       case sender.track do
         %MediaStreamTrack{streams: streams, id: id} when streams != [] ->
           {ssrc_attrs, rtx_ssrc_attrs} =
@@ -671,7 +680,7 @@ defmodule ExWebRTC.RTPTransceiver do
           ]
       end
 
-    [fid | ssrc_attrs]
+    [fid, cname_attr, rtx_cname_attr | msid_attrs]
   end
 
   # RFC 3264 (6.1) + RFC 8829 (5.3.1)

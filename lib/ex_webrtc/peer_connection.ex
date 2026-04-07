@@ -817,13 +817,26 @@ defmodule ExWebRTC.PeerConnection do
 
     fingerprint = DTLSTransport.get_fingerprint(state.dtls_transport)
 
+    # Determine our DTLS setup role from the remote offer (RFC 5763):
+    # - remote :actpass → we choose :active (we initiate DTLS handshake)
+    # - remote :active  → we must be :passive (they initiate)
+    # - remote :passive → we must be :active (we initiate)
+    # Using :active when possible ensures the server initiates DTLS, which is
+    # required for compatibility with GStreamer whepclientsrc, which responds to
+    # DTLS but does not initiate even when RFC requires it to.
+    local_setup =
+      case SDPUtils.get_dtls_role(remote_offer) do
+        {:ok, :active} -> :passive
+        _other -> :active
+      end
+
     opts =
       [
         ice_ufrag: ice_ufrag,
         ice_pwd: ice_pwd,
         ice_options: "trickle",
         fingerprint: {:sha256, Utils.hex_dump(fingerprint)},
-        setup: :active
+        setup: local_setup
       ]
 
     mlines =
@@ -1996,8 +2009,12 @@ defmodule ExWebRTC.PeerConnection do
           state.owner
         )
 
-      # infer our role from the remote role
-      dtls_role = if dtls_role in [:actpass, :passive], do: :active, else: :passive
+      # infer our DTLS role from the remote role (RFC 5763):
+      # - remote :actpass → we choose :active (we initiate DTLS; GStreamer whepclientsrc
+      #   sends actpass but does NOT initiate DTLS, so we must be the active/client side)
+      # - remote :active  → we must be :passive
+      # - remote :passive → we must be :active
+      dtls_role = if dtls_role == :active, do: :passive, else: :active
       DTLSTransport.start_dtls(state.dtls_transport, dtls_role, peer_fingerprint)
       sctp_transport = SCTPTransport.set_role(state.sctp_transport, dtls_role)
 
@@ -2151,6 +2168,12 @@ defmodule ExWebRTC.PeerConnection do
   end
 
   # See: https://www.w3.org/TR/webrtc/#ref-for-dfn-icerole-1
+  # If an explicit ice_role is configured, use that override instead of the computed role.
+  defp set_ice_role(%{config: %{ice_role: role}} = state, _desc_origin, _type, _ice_lite)
+       when role in [:controlling, :controlled] do
+    :ok = state.ice_transport.set_role(state.ice_pid, role)
+  end
+
   defp set_ice_role(state, :local, :offer, false) do
     :ok = state.ice_transport.set_role(state.ice_pid, :controlling)
   end
@@ -2452,8 +2475,15 @@ defmodule ExWebRTC.PeerConnection do
     end
   end
 
-  defp maybe_connect_sctp(%{current_remote_desc: {:answer, sdp}} = state) do
-    has_channel? = Enum.any?(sdp.media, &SDPUtils.data_channel?(&1))
+  defp maybe_connect_sctp(state) do
+    answer =
+      case state do
+        %{current_local_desc: {:answer, desc}} -> desc
+        %{current_remote_desc: {:answer, desc}} -> desc
+        _ -> nil
+      end
+
+    has_channel? = answer != nil and Enum.any?(answer.media, &SDPUtils.data_channel?(&1))
     connected? = state.dtls_state == :connected
 
     if has_channel? and connected? do
@@ -2464,8 +2494,6 @@ defmodule ExWebRTC.PeerConnection do
       state
     end
   end
-
-  defp maybe_connect_sctp(state), do: state
 
   defp handle_rtcp_packet(state, %ExRTCP.Packet.ReceiverReport{} = report) do
     with true <- :rtcp_reports in state.config.features,

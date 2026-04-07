@@ -3,6 +3,8 @@ defmodule ExWebRTC.PeerConnection.Configuration do
   `ExWebRTC.PeerConnection` configuration.
   """
 
+  use Bitwise, only_operators: true
+
   require Logger
 
   alias ExICE.ICEAgent
@@ -59,7 +61,19 @@ defmodule ExWebRTC.PeerConnection.Configuration do
     sdp_fmtp_line: %FMTP{pt: 45, level_idx: 5, profile: 0, tier: 0}
   }
 
-  @default_audio_codecs [@default_codec_params_opus]
+  # audio/ulpfec is included so that GStreamer's webrtcbin can properly configure
+  # its rtpulpfecdec element.  The whepclientsrc offer includes ulpfec at PT 123
+  # (48 kHz, channels=1 as ExSDP parses it); echoing it back in the answer causes
+  # webrtcbin to set pt=123 on rtpulpfecdec (passthrough=false) instead of
+  # pt=0/passthrough=true, which otherwise triggers a not-negotiated pipeline error.
+  @default_codec_params_ulpfec_audio %RTPCodecParameters{
+    payload_type: 120,
+    mime_type: "audio/ulpfec",
+    clock_rate: 48_000,
+    channels: 1
+  }
+
+  @default_audio_codecs [@default_codec_params_opus, @default_codec_params_ulpfec_audio]
   @default_video_codecs [
                           @default_codec_params_vp8,
                           @default_codec_params_h264,
@@ -221,6 +235,7 @@ defmodule ExWebRTC.PeerConnection.Configuration do
           ice_ip_filter: (:inet.ip_address() -> boolean()) | nil,
           ice_port_range: Enumerable.t(non_neg_integer()),
           ice_aggressive_nomination: boolean(),
+          ice_role: :controlling | :controlled | nil,
           host_to_srflx_ip_mapper: ICEAgent.host_to_srflx_ip_mapper() | nil,
           audio_codecs: [RTPCodecParameters.t()],
           video_codecs: [RTPCodecParameters.t()],
@@ -241,6 +256,7 @@ defmodule ExWebRTC.PeerConnection.Configuration do
                 ice_transport_policy: :all,
                 ice_port_range: [0],
                 ice_aggressive_nomination: false,
+                ice_role: nil,
                 host_to_srflx_ip_mapper: nil,
                 audio_codecs: @default_audio_codecs,
                 video_codecs: @default_video_codecs,
@@ -574,23 +590,29 @@ defmodule ExWebRTC.PeerConnection.Configuration do
       |> Enum.map(fn %RTPCodecParameters{sdp_fmtp_line: %FMTP{apt: apt} = fmtp} = rtx ->
         %RTPCodecParameters{rtx | sdp_fmtp_line: %FMTP{fmtp | apt: Map.fetch!(mapping, apt)}}
       end)
-      |> Enum.map_reduce(free_pts, fn rtx, free_pts ->
+      |> Enum.reduce({[], free_pts}, fn rtx, {acc, free_pts} ->
         case find_in_sdp_codecs(sdp_codecs, rtx) do
           # there is no such codec and its payload type is not used
           {nil, false} ->
-            {rtx, free_pts}
+            {[rtx | acc], free_pts}
 
-          # there is no such codec, but its payload type is used
+          # there is no such codec, but its payload type is used — drop if no free PTs left
           {nil, true} ->
-            [pt | rest] = free_pts
-            rtx = do_update_codec(rtx, pt)
-            {rtx, rest}
+            case free_pts do
+              [] ->
+                {acc, free_pts}
+
+              [pt | rest] ->
+                rtx = do_update_codec(rtx, pt)
+                {[rtx | acc], rest}
+            end
 
           {other, _pt_used} ->
             rtx = do_update_codec(rtx, other.payload_type)
-            {rtx, free_pts}
+            {[rtx | acc], free_pts}
         end
       end)
+      |> then(fn {rtxs, free_pts} -> {Enum.reverse(rtxs), free_pts} end)
 
     {codecs ++ rtxs, free_pts}
   end
@@ -657,7 +679,19 @@ defmodule ExWebRTC.PeerConnection.Configuration do
 
         other ->
           fbs = Enum.filter(sdp_codec.rtcp_fbs, &(&1 in other.rtcp_fbs))
-          [%RTPCodecParameters{sdp_codec | rtcp_fbs: fbs}]
+          # Clear useinbandfec for Opus: we never send FEC packets, and echoing
+          # useinbandfec=1 from the remote offer causes GStreamer to insert an
+          # rtpulpfecdec element in its receive pipeline which fails caps negotiation.
+          codec =
+            if String.downcase(sdp_codec.mime_type) == "audio/opus" and
+                 sdp_codec.sdp_fmtp_line != nil do
+              fmtp = %ExSDP.Attribute.FMTP{sdp_codec.sdp_fmtp_line | useinbandfec: false}
+              %RTPCodecParameters{sdp_codec | rtcp_fbs: fbs, sdp_fmtp_line: fmtp}
+            else
+              %RTPCodecParameters{sdp_codec | rtcp_fbs: fbs}
+            end
+
+          [codec]
       end
     end)
   end
@@ -669,18 +703,42 @@ defmodule ExWebRTC.PeerConnection.Configuration do
     String.downcase(c1.mime_type) == String.downcase(c2.mime_type) and
       c1.payload_type == c2.payload_type and
       c1.clock_rate == c2.clock_rate and
-      c1.channels == c2.channels and fmtp_equal?(c1, c2)
+      opus_channels_compatible?(c1, c2) and fmtp_equal?(c1, c2)
   end
 
   defp codec_equal_soft?(c1, c2) do
     String.downcase(c1.mime_type) == String.downcase(c2.mime_type) and
       c1.clock_rate == c2.clock_rate and
-      c1.channels == c2.channels and fmtp_equal_soft?(c1, c2)
+      opus_channels_compatible?(c1, c2) and fmtp_equal_soft?(c1, c2)
+  end
+
+  # RFC 7587 sec. 7: Opus SDP "channels" param can be 1 or 2 and both indicate
+  # a stereo-capable stream. GStreamer emits params=1 (channels=1) while we
+  # configure channels=2. Accept both when the codec is Opus.
+  defp opus_channels_compatible?(c1, c2) do
+    if String.downcase(c1.mime_type) == "audio/opus" do
+      c1.channels in [1, 2] and c2.channels in [1, 2]
+    else
+      c1.channels == c2.channels
+    end
   end
 
   defp fmtp_equal?(%{sdp_fmtp_line: nil}, _c2), do: true
   defp fmtp_equal?(_c1, %{sdp_fmtp_line: nil}), do: true
-  defp fmtp_equal?(c1, c2), do: c1.sdp_fmtp_line == c2.sdp_fmtp_line
+
+  defp fmtp_equal?(c1, c2) do
+    fmtp1 = %{c1.sdp_fmtp_line | pt: nil}
+    fmtp2 = %{c2.sdp_fmtp_line | pt: nil}
+
+    # RFC 6184: when level-asymmetry-allowed=1, apply the same H264 profile
+    # matching logic as fmtp_equal_soft? so that intersect_codecs (which uses
+    # the strict codec_equal?) also accepts H264 with different level bytes.
+    if h264_level_asymmetry_allowed?(fmtp1, fmtp2) do
+      h264_profile_matches?(fmtp1.profile_level_id, fmtp2.profile_level_id)
+    else
+      fmtp1 == fmtp2
+    end
+  end
 
   defp fmtp_equal_soft?(%{sdp_fmtp_line: nil}, _c2), do: true
   defp fmtp_equal_soft?(_c1, %{sdp_fmtp_line: nil}), do: true
@@ -689,8 +747,27 @@ defmodule ExWebRTC.PeerConnection.Configuration do
     fmtp1 = %{c1.sdp_fmtp_line | pt: nil}
     fmtp2 = %{c2.sdp_fmtp_line | pt: nil}
 
-    fmtp1 == fmtp2
+    # RFC 6184: when level-asymmetry-allowed=1, the level byte of
+    # profile-level-id may differ between offer and answer.
+    # Match only on the upper 2 bytes (profile_idc + constraint flags).
+    if h264_level_asymmetry_allowed?(fmtp1, fmtp2) do
+      h264_profile_matches?(fmtp1.profile_level_id, fmtp2.profile_level_id)
+    else
+      fmtp1 == fmtp2
+    end
   end
+
+  # Returns true when at least one side declares level-asymmetry-allowed=true
+  # and both have a profile_level_id (i.e. this is an H264 FMTP).
+  defp h264_level_asymmetry_allowed?(fmtp1, fmtp2) do
+    is_integer(fmtp1.profile_level_id) and
+      is_integer(fmtp2.profile_level_id) and
+      (fmtp1.level_asymmetry_allowed == true or fmtp2.level_asymmetry_allowed == true)
+  end
+
+  # Compare only profile_idc (bits 23-16) + constraint_set_flags (bits 15-8),
+  # ignoring the level_idc (bits 7-0).
+  defp h264_profile_matches?(id1, id2), do: id1 >>> 8 == id2 >>> 8
 
   @doc false
   @spec intersect_extensions(t(), ExSDP.Media.t()) :: [Extmap.t()]
